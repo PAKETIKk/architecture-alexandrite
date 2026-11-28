@@ -1,0 +1,65 @@
+@startuml
+title Чтение списка и изменение статуса заказа
+
+skinparam backgroundColor #FFFFFF
+skinparam shadowing false
+skinparam sequence {
+  BackgroundColor #FFFFFF
+  ParticipantBackgroundColor #FFFFFF
+  ParticipantBorderColor #444444
+  LifeLineBorderColor #777777
+  ArrowColor #333333
+  GroupBackgroundColor #FFFFFF
+}
+
+actor "Оператор" as Operator
+participant "MES UI" as UI
+participant "MES API" as API
+database "Redis cache" as Cache
+database "MES DB" as DB
+queue "RabbitMQ" as MQ
+participant "CRM API" as CRM
+
+== Чтение списка заказов ==
+Operator -> UI: Открыть дашборд / выбрать статус и страницу
+UI -> API: GET /orders?status&sort&page
+API -> Cache: GET generation для статуса/фильтра
+Cache --> API: Текущая версия набора
+API -> API: Построить ключ из фильтра, сортировки, размера страницы и generation
+API -> Cache: GET cache key
+alt Cache hit
+  Cache --> API: Список заказов
+else Cache miss
+  Cache --> API: Miss
+  API -> DB: SELECT по статусу, сортировке и странице
+  DB --> API: Результат запроса
+  API -> Cache: SET key, result, TTL=60s
+  Cache --> API: Записано
+end
+API --> UI: Список заказов
+UI --> Operator: Показать страницу
+
+== Изменение статуса / взятие заказа ==
+Operator -> UI: Взять заказ / изменить статус
+UI -> API: PUT /orders/{id}/status + expected version
+API -> DB: UPDATE статуса с проверкой текущей версии
+DB --> API: Commit OK / конфликт статуса
+alt Изменение успешно
+  API -> Cache: INCR generation старого и нового статуса
+  Cache --> API: Версии изменены; старые ключи устарели
+  API -> MQ: Опубликовать событие смены статуса
+  MQ --> CRM: Доставить событие CRM
+  API --> UI: Успех
+else Заказ уже взят / статус изменён
+  API --> UI: Конфликт; обновить список
+end
+UI --> Operator: Показать результат операции
+
+note over API,Cache
+  Кешируются только чтения списка.
+  MES DB остаётся источником истины.
+  При недоступности кеша MES API читает из БД;
+  TTL ограничивает устаревание при сбое инвалидации.
+end note
+
+@enduml
